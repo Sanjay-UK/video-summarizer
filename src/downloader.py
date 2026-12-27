@@ -20,9 +20,11 @@ from config import DOWNLOADS_DIR
 
 ALLOWED_NETLOCS = ("www.youtube.com", "youtube.com", "youtu.be", "www.youtu.be")
 
-# Player clients that work around YouTube SABR / anti-bot restrictions (Aug 2025+).
-# Android is tried first; combined clients provide fallbacks if one response lacks formats.
-YOUTUBE_CLIENT_FALLBACKS = [
+# Player clients for YouTube SABR / missing-format fallbacks (2025+).
+# Default yt-dlp clients (visionos/m3u8) must run first — android-only often returns no HTTPS formats.
+YOUTUBE_CLIENT_FALLBACKS: list[dict] = [
+    {},
+    {"extractor_args": {"youtube": {"player_client": ["default", "mweb"]}}},
     {"extractor_args": {"youtube": {"player_client": ["android"]}}},
     {"extractor_args": {"youtube": {"player_client": ["tv", "android"]}}},
     {"extractor_args": {"youtube": {"player_client": ["android", "web_embedded"]}}},
@@ -69,8 +71,30 @@ def _base_ytdlp_opts() -> dict:
     return {
         "quiet": True,
         "no_warnings": True,
-        "extractor_args": {"youtube": {"player_client": ["android"]}},
     }
+
+
+def _format_preferences(quality: int) -> list[str]:
+    """yt-dlp format strings, most preferred first."""
+    q = int(quality)
+    return [
+        (
+            f"bestvideo[height<={q}]+bestaudio/bestvideo+bestaudio/"
+            f"best[height<={q}][ext=mp4]/best[height<={q}]/best"
+        ),
+        "bestvideo+bestaudio/best",
+        "bv*+ba/b",
+        "best[ext=mp4]/best",
+    ]
+
+
+def _format_unavailable(error: str) -> bool:
+    low = (error or "").lower()
+    return (
+        "requested format is not available" in low
+        or "only images are available" in low
+        or "no video formats" in low
+    )
 
 
 def get_video_meta(url: str) -> Tuple[str, str, List[Tuple[int, str]]]:
@@ -104,13 +128,16 @@ def get_video_meta(url: str) -> Tuple[str, str, List[Tuple[int, str]]]:
     return title, video_id, qualities
 
 
-def _build_download_opts(out_dir: Path, base_name: str, quality: int, progress_hook=None) -> dict:
-    format_str = (
-        f"bestvideo[height<={quality}]+bestaudio/"
-        f"best[height<={quality}]/best"
-    )
+def _build_download_opts(
+    out_dir: Path,
+    base_name: str,
+    quality: int,
+    progress_hook=None,
+    *,
+    format_str: Optional[str] = None,
+) -> dict:
     return {
-        "format": format_str,
+        "format": format_str or _format_preferences(quality)[0],
         "merge_output_format": "mp4",
         "outtmpl": str(out_dir / base_name) + ".%(ext)s",
         "quiet": False,
@@ -143,26 +170,49 @@ def _download_with_clients(
 ) -> tuple[Optional[Path], Optional[str]]:
     """Try each YouTube player client. Returns (path, last_error_text); path is None when all clients fail."""
     video_path = out_dir / f"{base_name}.mp4"
-    base_opts = _build_download_opts(out_dir, base_name, quality, progress_hook)
+    formats = _format_preferences(quality)
     errors: list[str] = []
 
     for client_args in YOUTUBE_CLIENT_FALLBACKS:
-        client_name = client_args["extractor_args"]["youtube"]["player_client"]
-        print(f"[INFO] Trying player client(s): {', '.join(client_name)}")
-        opts = {**base_opts, **client_args}
-        error = _try_download(url, opts)
-        if error is None and video_path.exists():
-            return video_path, None
-        if error:
-            errors.append(error)
+        if client_args:
+            client_name = client_args["extractor_args"]["youtube"]["player_client"]
+            print(f"[INFO] Trying player client(s): {', '.join(client_name)}")
+        else:
+            print("[INFO] Trying yt-dlp default player clients")
 
-        # yt-dlp may write a different extension before merge
-        for candidate in out_dir.glob(f"{base_name}.*"):
-            if candidate.suffix.lower() in {".mp4", ".mkv", ".webm"}:
-                if candidate != video_path and candidate.suffix.lower() != ".mp4":
-                    candidate.rename(video_path)
-                if video_path.exists():
-                    return video_path, None
+        fmt_index = 0
+        while fmt_index < len(formats):
+            format_str = formats[fmt_index]
+            if fmt_index > 0:
+                print(f"[INFO] Trying alternate format: {format_str}")
+            opts = {
+                **_build_download_opts(
+                    out_dir,
+                    base_name,
+                    quality,
+                    progress_hook,
+                    format_str=format_str,
+                ),
+                **client_args,
+            }
+            error = _try_download(url, opts)
+            if error is None and video_path.exists():
+                return video_path, None
+
+            # yt-dlp may write a different extension before merge
+            for candidate in out_dir.glob(f"{base_name}.*"):
+                if candidate.suffix.lower() in {".mp4", ".mkv", ".webm"}:
+                    if candidate != video_path and candidate.suffix.lower() != ".mp4":
+                        candidate.rename(video_path)
+                    if video_path.exists():
+                        return video_path, None
+
+            if error:
+                if _format_unavailable(error) and fmt_index + 1 < len(formats):
+                    fmt_index += 1
+                    continue
+                errors.append(error)
+            break
 
     return None, pick_error_text(errors) or "download failed with all player clients"
 
