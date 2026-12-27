@@ -19,12 +19,28 @@ RUNTIME_RUNPOD = "runpod"
 VALID_RUNTIMES = frozenset({RUNTIME_LOCAL, RUNTIME_RUNPOD})
 
 
+def default_pipeline_runtime(saved: dict[str, Any] | None = None) -> str:
+    """Prefer cloud GPU when a serverless endpoint is already deployed."""
+    selection = saved if saved is not None else load_saved_selection()
+    if not selection:
+        return RUNTIME_LOCAL
+    mode = (selection.get("compute_mode") or load_compute_mode()).strip().lower()
+    if mode != COMPUTE_MODE_SERVERLESS:
+        return RUNTIME_LOCAL
+    deploy = selection.get("deploy") or {}
+    endpoint_id = (selection.get("serverless_endpoint_id") or deploy.get("endpoint_id") or "").strip()
+    if deploy.get("status") == "deployed" and endpoint_id:
+        return RUNTIME_RUNPOD
+    return RUNTIME_LOCAL
+
+
 def load_pipeline_runtime() -> str:
     saved = load_saved_selection()
+    fallback = default_pipeline_runtime(saved)
     if not saved:
-        return RUNTIME_LOCAL
-    value = (saved.get("pipeline_runtime") or RUNTIME_LOCAL).strip().lower()
-    return value if value in VALID_RUNTIMES else RUNTIME_LOCAL
+        return fallback
+    value = (saved.get("pipeline_runtime") or fallback).strip().lower()
+    return value if value in VALID_RUNTIMES else fallback
 
 
 def save_pipeline_runtime(runtime: str) -> dict[str, Any]:
