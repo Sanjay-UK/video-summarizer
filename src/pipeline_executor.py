@@ -134,12 +134,14 @@ class ServerlessRunpodPipelineExecutor(PipelineExecutor):
         from datetime import datetime, timezone
 
         from src.runpod_serverless import (
+            ensure_account_has_funds,
             load_endpoint_id_from_selection,
             run_heavy_phase_via_serverless,
             save_job_metrics_to_selection,
         )
 
         endpoint_id = load_endpoint_id_from_selection()
+        ensure_account_has_funds(log)
         result = run_heavy_phase_via_serverless(
             endpoint_id=endpoint_id,
             job_id=job_id,

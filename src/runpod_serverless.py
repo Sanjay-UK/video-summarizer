@@ -3,6 +3,7 @@
 from __future__ import annotations
 from src.log_safety import redact
 
+import http.client
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from src.runpod_serverless_payload import (
 
 RUNPOD_API_BASE = "https://api.runpod.io/v2"
 RUNPOD_INFERENCE_BASE = "https://api.runpod.ai/v2"
+RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
 RUNPOD_CONSOLE_SERVERLESS = "https://www.runpod.io/console/serverless/{endpoint_id}"
 
 TERMINAL_JOB_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"})
@@ -261,6 +263,32 @@ class EndpointNotReadyError(RuntimeError):
     """The endpoint stayed paused past the readiness timeout. No job was accepted."""
 
 
+class TransientStatusError(RuntimeError):
+    """A status check failed in a way that says nothing about the job itself (HTTP 429 or 5xx)."""
+
+
+class JobEndedError(RuntimeError):
+    """RunPod reported a final status other than COMPLETED. There is nothing left to cancel."""
+
+
+class QueueTimeoutError(RuntimeError):
+    """No worker picked the job up in time. The message is safe to show to users."""
+
+    code = "PROCESSING_CAPACITY_UNAVAILABLE"
+
+
+class InsufficientFundsError(RuntimeError):
+    """RunPod reports no usable balance. The message is safe to show to users."""
+
+    code = "PROCESSING_BALANCE_EMPTY"
+
+
+# Longer than RUNPOD_INIT_TIMEOUT (800 s), so a slow but healthy cold start is not cut off.
+QUEUE_TIMEOUT_SEC = 1200.0
+QUEUE_CHECK_SEC = 60.0
+STATUS_OUTAGE_SEC = 600.0
+STATUS_RETRY_SEC = 10.0
+
 JOB_ACCEPT_TIMEOUT_SEC = 240.0
 JOB_ACCEPT_RETRY_SEC = 10.0
 
@@ -336,7 +364,14 @@ def submit_and_wait(
     with job_lease(endpoint_id, label, _log):
         job_id = submit_job_when_ready(endpoint_id, job_input, log=_log)
         _log(f"RunPod {label} job submitted: {job_id}")
-        result = poll_job_until_done(endpoint_id, job_id, log=_log, max_wait_sec=max_wait_sec)
+        try:
+            result = poll_job_until_done(endpoint_id, job_id, log=_log, max_wait_sec=max_wait_sec)
+        except JobEndedError:
+            raise
+        except Exception:
+            # The app stops waiting here. Without a cancel, the job could start later and be billed for nothing.
+            cancel_job(endpoint_id, job_id, _log)
+            raise
         # Always carry the ID that RunPod accepted, so callers never need a separate variable for it.
         result.setdefault("id", job_id)
         return result
@@ -475,8 +510,67 @@ def get_job_status(endpoint_id: str, job_id: str) -> dict[str, Any]:
     )
     if status != 200:
         detail = payload.get("detail") or payload.get("title") or f"HTTP {status}"
-        raise RuntimeError(f"RunPod /status failed: {detail}")
+        message = f"RunPod /status failed (HTTP {status}): {_gateway_error_text(status, detail)}"
+        if status == 429 or status >= 500:
+            raise TransientStatusError(message)
+        raise RuntimeError(message)
     return payload
+
+
+def cancel_job(endpoint_id: str, job_id: str, log: Callable[[str], None]) -> bool:
+    """Cancel a job this app no longer waits for, so it cannot start later and cost money. Never raises."""
+    try:
+        status, payload = _inference_request("POST", endpoint_id, f"/cancel/{job_id.strip()}", timeout=30)
+    except Exception as exc:  # noqa: BLE001 — the caller is already reporting the job's own error
+        log(f"WARNING: could not cancel RunPod job {job_id} ({type(exc).__name__}); cancel it in the console.")
+        return False
+    if status not in (200, 201, 204):
+        log(f"WARNING: could not cancel RunPod job {job_id} (HTTP {status}); cancel it in the console.")
+        return False
+    log(f"RunPod job {job_id} cancelled.")
+    return True
+
+
+def ensure_account_has_funds(log: Callable[[str], None]) -> None:
+    """Stop before submitting when RunPod reports no usable balance.
+
+    A failed balance lookup does not block the job: only a definite 'no funds' answer does.
+    """
+    try:
+        req = urllib.request.Request(
+            RUNPOD_GRAPHQL_URL,
+            data=json.dumps({"query": "query { myself { clientBalance underBalance } }"}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {_api_key()}",
+                "Content-Type": "application/json",
+                "User-Agent": "video-summarizer",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            account = json.loads(resp.read().decode("utf-8"))["data"]["myself"]
+        balance = float(account["clientBalance"])
+        under = account.get("underBalance") is True
+    except Exception as exc:  # noqa: BLE001
+        log(f"RunPod balance check unavailable ({type(exc).__name__}); continuing.")
+        return
+    log(f"RunPod balance: ${balance:.2f}")
+    if under or balance <= 0:
+        raise InsufficientFundsError(
+            "The processing account has no remaining balance. Add funds, then try again."
+        )
+
+
+def _check_queued_job(endpoint_id: str, job_id: str, waited: float, log: Callable[[str], None]) -> bool:
+    """Log why a job is still queued and re-enable a paused endpoint. True when a worker is starting or running."""
+    try:
+        _enable_workers_if_paused(endpoint_id, log)
+    except Exception as exc:  # noqa: BLE001 — diagnostics must not fail the job
+        log(f"Could not check RunPod endpoint capacity ({type(exc).__name__}).")
+    health, err = get_serverless_health(endpoint_id)
+    workers = (health or {}).get("workers") or {}
+    log(f"RunPod job {job_id} queued for {waited:.0f}s; workers: {err or workers}")
+    return any(int(workers.get(k) or 0) > 0 for k in ("initializing", "ready", "idle", "running"))
 
 
 def poll_job_until_done(
@@ -486,21 +580,52 @@ def poll_job_until_done(
     log: Callable[[str], None] | None = None,
     poll_interval_sec: float = 2.0,
     max_wait_sec: float = 7200,
+    queue_timeout_sec: float = QUEUE_TIMEOUT_SEC,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Poll job status; log delayTime/executionTime when available."""
-    deadline = time.monotonic() + max_wait_sec
+    """Poll job status until it ends; log delayTime/executionTime when available.
+
+    Temporary status failures (network, HTTP 429, HTTP 5xx) are retried until they last STATUS_OUTAGE_SEC without
+    a break. A job that stays queued for queue_timeout_sec with no worker raises QueueTimeoutError. If a worker is
+    starting or running, the job may wait up to twice that long.
+    """
+    _log = log or (lambda _m: None)
+    deadline = clock() + max_wait_sec
     last_status = ""
-    while time.monotonic() < deadline:
-        data = get_job_status(endpoint_id, job_id)
+    outage_since: float | None = None
+    queued_since: float | None = None
+    next_queue_check = 0.0
+    while clock() < deadline:
+        try:
+            data = get_job_status(endpoint_id, job_id)
+        except (TransientStatusError, OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+            now = clock()
+            if outage_since is None:
+                outage_since = now
+                _log(f"RunPod status check failed ({redact(str(exc))}); the job is still active, retrying.")
+            if now - outage_since >= STATUS_OUTAGE_SEC:
+                raise RuntimeError(
+                    f"RunPod status unavailable for {now - outage_since:.0f}s: {redact(str(exc))}"
+                ) from exc
+            sleep(max(poll_interval_sec, STATUS_RETRY_SEC))
+            continue
+        if outage_since is not None:
+            _log("RunPod status checks recovered.")
+            outage_since = None
         st = data.get("status") or ""
-        if st != last_status and log:
-            log(f"RunPod job {job_id}: {st}")
+        if st != last_status:
+            _log(f"RunPod job {job_id}: {st}")
+            if st == "IN_QUEUE":
+                _log("Waiting in the queue for processing to start.")
+            elif st == "IN_PROGRESS":
+                _log("Processing started.")
             last_status = st
         if st in TERMINAL_JOB_STATUSES:
             delay_ms = data.get("delayTime")
             exec_ms = data.get("executionTime")
-            if log and delay_ms is not None:
-                log(
+            if delay_ms is not None:
+                _log(
                     f"RunPod metrics — delayTime: {int(delay_ms)} ms "
                     f"({int(delay_ms) / 1000:.1f}s), "
                     f"executionTime: {int(exec_ms or 0)} ms "
@@ -508,9 +633,25 @@ def poll_job_until_done(
                 )
             if st != "COMPLETED":
                 err = data.get("error") or data
-                raise RuntimeError(f"RunPod job {job_id} ended with {st}: {err}")
+                raise JobEndedError(f"RunPod job {job_id} ended with {st}: {err}")
             return data
-        time.sleep(poll_interval_sec)
+        if st == "IN_QUEUE":
+            now = clock()
+            if queued_since is None:
+                queued_since = now
+                next_queue_check = now + QUEUE_CHECK_SEC
+            waited = now - queued_since
+            if now >= next_queue_check:
+                next_queue_check = now + QUEUE_CHECK_SEC
+                worker_active = _check_queued_job(endpoint_id, job_id, waited, _log)
+                if waited >= queue_timeout_sec * (2 if worker_active else 1):
+                    raise QueueTimeoutError(
+                        f"Processing could not start within {waited / 60:.0f} minutes because no capacity "
+                        "was available. Please try again later."
+                    )
+        else:
+            queued_since = None
+        sleep(poll_interval_sec)
     raise RuntimeError(f"RunPod job {job_id} timed out after {max_wait_sec}s")
 
 

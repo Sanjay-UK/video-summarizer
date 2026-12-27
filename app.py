@@ -56,6 +56,7 @@ from src.compute_deploy import (
     stop_saved_runpod_pod,
 )
 from src.compute_status import get_compute_deploy_status
+from src.runpod_serverless import InsufficientFundsError, QueueTimeoutError
 from src.pipeline_executor import (
     apply_runtime_side_effects,
     build_executor,
@@ -492,7 +493,9 @@ def process_video(
         job.add_log(error_msg)
         job.mark_failed(
             str(e),
-            e.code if isinstance(e, (YouTubeDownloadError, s3.HighlightStoreError)) else None,
+            e.code
+            if isinstance(e, (YouTubeDownloadError, s3.HighlightStoreError, QueueTimeoutError, InsufficientFundsError))
+            else None,
         )
         import traceback
         print(safe_traceback())
@@ -1209,6 +1212,8 @@ def log_runpod_ssh_health_on_startup() -> None:
 
 
 if __name__ == "__main__":
+    # Write each log line at once. Python otherwise buffers output sent to a file, which hides errors until exit.
+    sys.stdout.reconfigure(line_buffering=True)
     print("Starting Video Summarization Web App...")
     log_ffmpeg_subtitles_status_on_startup()
     log_runpod_ssh_health_on_startup()
